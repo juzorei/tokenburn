@@ -3,8 +3,6 @@
 > 💰 **15k в день → 35.4k в основной баланс** · **15k в неделю → 5k dedicated (Astra-专属余额)**
 >
 > 🎁 Первые 15k бесплатно: [бот выдаёт 1k баланса за каждый TG-аккаунт](https://t.me/xingchi66bot?start=inv_6623976830) — 15 аккаунтов = весь дневной тир
->
-> ⚙️ [GitHub](https://github.com/juzorei/tokenburn) · [Лендинг](https://juzorei.github.io/tokenburn/)
 
 # tokenburn — слив квоты через Responses API (мульти-ключ)
 
