@@ -1,0 +1,16 @@
+# secrets — никогда не коммитить
+keys.txt
+key.txt
+*.key
+
+# runtime artifacts
+__pycache__/
+*.pyc
+*.log
+report*.json
+state*.json
+*.out
+
+# OS junk
+Thumbs.db
+.DS_Store

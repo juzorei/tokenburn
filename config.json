@@ -1,0 +1,25 @@
+{
+  "url": "https://api.xingchiapi.com/v1/responses",
+  "model": "gpt-6.1-sol",
+  "key_file": "C:\\Users\\jzr\\Downloads\\Text Document (17).txt",
+  "keys_file": "keys.txt",
+  "workers_per_key": 6,
+  "mode": "input",
+  "input_chars": 1200000,
+  "stagger": 6,
+  "max_output": 32000,
+  "reasoning": "high",
+  "_prices_usd_per_token": {
+    "input_uncached": 2.0e-6,
+    "cache_read": 1.1e-7,
+    "output": 1.0e-5
+  },
+  "_notes": {
+    "keys": "все ключи в keys.txt (по одному на строку или через запятую) — движок раздаст по 10 воркеров на каждый",
+    "workers_per_key": "лимит параллельности на ключ = 10; выше не поднимать — 429",
+    "mode_input": "главный режим: ~770k input токенов за запрос = ~$1.5; UUID-префикс ломает кэш, весь контекст по полной цене",
+    "context": "окно ~1M токенов; 1.2M символов (770k tok) ок, 1.5M — 400 exceeds; при ошибке движок сам ужимает на 15%",
+    "mode_output": "mode=output, max_output=24000 — дорогие output-токены, но не рви соединение",
+    "dead_keys": "401/402/403 -> ключ dead, его воркеры уходят, остальные продолжают"
+  }
+}
