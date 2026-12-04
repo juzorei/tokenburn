@@ -1,7 +1,7 @@
 {
   "url": "https://api.xingchiapi.com/v1/responses",
   "model": "gpt-6.1-sol",
-  "key_file": "C:\\Users\\jzr\\Downloads\\Text Document (17).txt",
+  "key_file": "keys.txt",
   "keys_file": "keys.txt",
   "workers_per_key": 6,
   "mode": "input",

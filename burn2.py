@@ -34,7 +34,7 @@ from urllib.parse import urlparse
 
 DEFAULT_URL = "https://api.xingchiapi.com/v1/responses"
 DEFAULT_MODEL = "gpt-6.1-sol"
-DEFAULT_KEY_FILE = r"C:\Users\jzr\Downloads\Text Document (17).txt"
+DEFAULT_KEY_FILE = "keys.txt"
 
 PRICE_IN = 4.0e-6
 PRICE_CACHE = 2.0e-7

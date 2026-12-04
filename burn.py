@@ -37,7 +37,7 @@ import urllib.request
 
 DEFAULT_URL = "https://api.xingchiapi.com/v1/responses"
 DEFAULT_MODEL = "gpt-6.1-sol"
-DEFAULT_KEY_FILE = r"C:\Users\jzr\Downloads\Text Document (17).txt"
+DEFAULT_KEY_FILE = "keys.txt"
 
 # Provider price table — from the account's live Cost Breakdown (effort=Max).
 PRICE_IN = 4.0e-6      # uncached input token  ($4 / 1M)
