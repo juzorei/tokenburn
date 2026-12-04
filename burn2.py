@@ -625,7 +625,9 @@ def main():
         print("no keys", file=sys.stderr)
         sys.exit(1)
     if cfg.workers_per_key is None:
-        cfg.workers_per_key = max(1, 60 // len(keys))
+        # Hard cap 10/key: more concurrent requests per key trips the provider's
+        # ban heuristics. Account-wide ~60 total, but never exceed 10 per key.
+        cfg.workers_per_key = min(10, max(1, 60 // len(keys)))
     cfg._key_states = [KeyState(key=k, label=f"k{i}", workers=cfg.workers_per_key)
                        for i, k in enumerate(keys)]
     os.makedirs(cfg.outdir, exist_ok=True)

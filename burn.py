@@ -445,8 +445,9 @@ def main():
         print("no keys", file=sys.stderr)
         sys.exit(1)
     if cfg.workers_per_key is None:
-        # account-wide concurrency ceiling is ~60 regardless of key count
-        cfg.workers_per_key = max(1, 60 // len(keys))
+        # account-wide ceiling ~60, BUT hard cap 10/key — more concurrent requests
+        # per key trips the provider's ban heuristics.
+        cfg.workers_per_key = min(10, max(1, 60 // len(keys)))
     cfg._key_states = [KeyState(key=k, label=f"k{i}", workers=cfg.workers_per_key)
                        for i, k in enumerate(keys)]
     os.makedirs(cfg.outdir, exist_ok=True)
