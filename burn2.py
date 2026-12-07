@@ -607,6 +607,11 @@ def parse_args():
 
 
 def main():
+    for _s in (sys.stdout, sys.stderr):
+        try:
+            _s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     cfg = parse_args()
     if cfg.dry_run:
         rng = random.Random(1)
