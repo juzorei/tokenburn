@@ -41,6 +41,9 @@ PRICE_IN = 4.0e-6
 PRICE_CACHE = 2.0e-7
 PRICE_OUT = 1.5e-5
 
+# Provider error codes that mean "payload too big right now" -> shrink and retry.
+CTX_ERR_CODES = {"context_length_exceeded", "upstream_error", "gateway_concurrency_limit"}
+
 # Rotating, plausible Codex-style clients (real ones change across versions/OSes).
 USER_AGENTS = [
     "codex_cli_rs/0.47.0 (Windows 10.0.26200; x86_64) codex-cli",
@@ -248,15 +251,16 @@ class Conn:
 
     def post_stream(self, body: bytes, headers: dict):
         """Send stream=true, drain SSE to EOF (keeps the connection reusable),
-        return (status, usage)."""
+        return (status, usage, raw, err_code)."""
         if self.c is None:
             self._new()
         try:
             self.c.request("POST", self.path, body=body, headers=headers)
             resp = self.c.getresponse()
             if resp.status != 200:
-                return resp.status, None, resp.read()
+                return resp.status, None, resp.read(), None
             usage = None
+            err_code = None
             while True:
                 line = resp.readline()
                 if not line:
@@ -277,9 +281,12 @@ class Conn:
                         usage = robj["usage"]
                     elif t == "response.metadata" and not usage and obj.get("usage"):
                         usage = obj["usage"]
-                    elif t == "error":
+                    elif t in ("error", "response.failed"):
                         usage = None
-            return 200, usage, b""
+                        e = robj.get("error") or obj.get("error") or obj
+                        if isinstance(e, dict):
+                            err_code = e.get("code") or e.get("type") or err_code
+            return 200, usage, b"", err_code
         except Exception:
             try:
                 self.c.close()
@@ -341,13 +348,22 @@ def worker(ks: KeyState, cfg, stop, hard_stop, log, total: TotalCost):
         body = build_body(cfg, rng)
         headers = headers_for(cfg, ks.key, rng)
         t0 = time.time()
+        shrunk = False
+        old_chars = 0
         try:
             if cfg.stream:
-                status, usage, raw = conn.post_stream(body, headers)
+                status, usage, raw, err_code = conn.post_stream(body, headers)
                 if status == 200 and usage is None:
                     with ks.lock:
                         ks.err += 1
-                    log.log(f"[{ks.label}] stream ended without usage")
+                        if err_code in CTX_ERR_CODES:
+                            old_chars = cfg.context_chars
+                            cfg.context_chars = max(200_000, int(old_chars * 0.9))
+                            shrunk = True
+                    if shrunk:
+                        log.log(f"[{ks.label}] {err_code}: context-chars {old_chars}->{cfg.context_chars}")
+                    else:
+                        log.log(f"[{ks.label}] stream ended without usage ({err_code})")
                     continue
             else:
                 status, raw = conn.post(body, headers)
