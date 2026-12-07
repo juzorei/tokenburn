@@ -269,8 +269,11 @@ class Conn:
                     except json.JSONDecodeError:
                         continue
                     t = obj.get("type")
-                    if t == "response.completed":
-                        usage = (obj.get("response") or {}).get("usage") or usage
+                    resp = obj.get("response") or {}
+                    if t in ("response.completed", "response.incomplete") and resp.get("usage"):
+                        usage = resp["usage"]
+                    elif t == "response.metadata" and not usage and resp.get("usage"):
+                        usage = resp["usage"]
                     elif t == "error":
                         usage = None
             return 200, usage, b""
