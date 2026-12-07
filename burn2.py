@@ -27,6 +27,7 @@ import random
 import signal
 import sys
 import threading
+import socket
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -268,12 +269,14 @@ class Conn:
                         obj = json.loads(chunk)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(obj, dict):
+                        continue
                     t = obj.get("type")
-                    resp = obj.get("response") or {}
-                    if t in ("response.completed", "response.incomplete") and resp.get("usage"):
-                        usage = resp["usage"]
-                    elif t == "response.metadata" and not usage and resp.get("usage"):
-                        usage = resp["usage"]
+                    robj = obj.get("response") or {}
+                    if t in ("response.completed", "response.incomplete") and robj.get("usage"):
+                        usage = robj["usage"]
+                    elif t == "response.metadata" and not usage and obj.get("usage"):
+                        usage = obj["usage"]
                     elif t == "error":
                         usage = None
             return 200, usage, b""
