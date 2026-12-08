@@ -48,8 +48,8 @@ CTX_ERR_CODES = {"context_length_exceeded", "upstream_error", "gateway_concurren
 # per-request value collapses and the burn is pointless.
 MIN_CONTEXT_CHARS = 1_600_000
 # Hard floor for a single request: below this the request is not worth sending.
-MIN_INPUT_TOKENS = 700_000
-MAX_CONTEXT_CHARS = 3_600_000
+MIN_INPUT_TOKENS = 900_000
+MAX_CONTEXT_CHARS = 4_600_000
 
 # Rotating, plausible Codex-style clients (real ones change across versions/OSes).
 USER_AGENTS = [
@@ -298,18 +298,6 @@ class Conn:
                         # provider still has queued (a few KB) with a short
                         # deadline, so the server sees a complete response and
                         # does not keep the request pinned as "active".
-                        try:
-                            self.c.sock.settimeout(5.0)
-                            while True:
-                                tail = resp.read(65536)
-                                if not tail:
-                                    break
-                        except Exception:
-                            pass
-                        try:
-                            self.c.sock.settimeout(self.timeout)
-                        except Exception:
-                            pass
                         break
                     elif t == "response.metadata" and not usage and obj.get("usage"):
                         usage = obj["usage"]
@@ -397,9 +385,12 @@ class Gate:
     def reserve(self, weight, stop, hard_stop):
         while not stop.is_set() and not hard_stop.is_set():
             with self.lock:
+                # The token budget is the real ceiling: the gateway rejects on
+                # total tokens in flight, not on request count. Respecting the
+                # budget is what stops the 14-thread stampede above it.
                 fits_tokens = self.tokens + weight <= self.budget
                 below_target = self.inflight < self.target
-                if fits_tokens or below_target:
+                if fits_tokens and below_target:
                     self.inflight += 1
                     self.tokens += weight
                     self.peak_inflight = max(self.peak_inflight, self.inflight)
@@ -415,14 +406,14 @@ class Gate:
     def on_ok(self):
         with self.lock:
             self.ok += 1
-            if self.ok >= 10 and self.budget < self.ceil:
-                self.budget = min(self.ceil, int(self.budget * 1.15))
+            if self.ok >= 20 and self.budget < self.ceil:
+                self.budget = min(self.ceil, int(self.budget * 1.10))
                 self.ok = 0
 
     def on_reject(self):
         with self.lock:
             self.rejects += 1
-            self.budget = max(self.floor, int(self.budget * 0.7))
+            self.budget = max(self.floor, int(self.budget * 0.8))
             self.ok = 0
 
     def on_reset(self):
@@ -772,9 +763,9 @@ def parse_args():
     p.add_argument("--keys-file", default=None)
     p.add_argument("--key-file", default=DEFAULT_KEY_FILE)
     p.add_argument("--workers-per-key", type=int, default=None)
-    p.add_argument("--context-chars", type=int, default=3_400_000,
+    p.add_argument("--context-chars", type=int, default=3_800_000,
                    help="realistic repo-dump size in chars (~0.5 tok/char -> ~800k tok)")
-    p.add_argument("--target-tokens", type=int, default=820_000,
+    p.add_argument("--target-tokens", type=int, default=1_000_000,
                    help="auto-calibrate payload size toward this input-token count (0=off)")
     p.add_argument("--jitter-size", type=float, default=0.08,
                    help="vary payload size per request by +/- this fraction")
@@ -785,7 +776,7 @@ def parse_args():
                    help="stop when cumulative cost reaches this many USD (0=off)")
     p.add_argument("--duration", type=int, default=0)
     p.add_argument("--timeout", type=int, default=240)
-    p.add_argument("--gate-budget", type=int, default=12_000_000,
+    p.add_argument("--gate-budget", type=int, default=10_000_000,
                    help="initial token weight allowed in flight (provider caps this)")
     p.add_argument("--gate-floor", type=int, default=1_000_000,
                    help="lowest budget the adaptive gate will fall back to")
@@ -834,6 +825,9 @@ def main():
         # Hard cap 10/key: more concurrent requests per key trips the provider's
         # ban heuristics. Account-wide ~60 total, but never exceed 10 per key.
         cfg.workers_per_key = min(10, max(1, 60 // len(keys)))
+    # The provider allows at most 10 concurrent requests per key; anything
+    # higher just gets rejected with gateway_concurrency_limit.
+    cfg.workers_per_key = min(10, max(1, cfg.workers_per_key))
     cfg._key_states = [KeyState(key=k, label=f"k{i}", workers=cfg.workers_per_key)
                        for i, k in enumerate(keys)]
     os.makedirs(cfg.outdir, exist_ok=True)
