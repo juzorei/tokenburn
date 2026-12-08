@@ -44,6 +44,13 @@ PRICE_OUT = 1.5e-5
 # Provider error codes that mean "payload too big right now" -> shrink and retry.
 CTX_ERR_CODES = {"context_length_exceeded", "upstream_error", "gateway_concurrency_limit"}
 
+# Never shrink below this: ~1.6M chars ≈ 450k input tokens. Below that the
+# per-request value collapses and the burn is pointless.
+MIN_CONTEXT_CHARS = 1_600_000
+# Hard floor for a single request: below this the request is not worth sending.
+MIN_INPUT_TOKENS = 700_000
+MAX_CONTEXT_CHARS = 3_900_000
+
 # Rotating, plausible Codex-style clients (real ones change across versions/OSes).
 USER_AGENTS = [
     "codex_cli_rs/0.47.0 (Windows 10.0.26200; x86_64) codex-cli",
@@ -307,7 +314,7 @@ def build_body(cfg, rng) -> bytes:
     n = cfg.context_chars
     if cfg.jitter_size:
         n = int(n * rng.uniform(1 - cfg.jitter_size, 1 + cfg.jitter_size))
-    text = gen_context(max(50_000, n), rng)
+    text = gen_context(max(MIN_CONTEXT_CHARS, n), rng)
     payload = {
         "model": cfg.model,
         "input": text,
@@ -330,8 +337,84 @@ def headers_for(cfg, key, rng):
     return h
 
 
-def worker(ks: KeyState, cfg, stop, hard_stop, log, total: TotalCost):
+
+class Gate:
+    """Concurrency governor for the provider gateway.
+
+    Two knobs:
+      * target  — how many requests we WANT in flight (default 10, one per thread)
+      * budget  — hard token cap discovered by probing; lowered on rejection
+
+    A worker may enter when either the target is not yet reached, or the
+    remaining token budget still covers its payload. Rejections lower the
+    budget; a run of successes raises it again.
+    """
+
+    def __init__(self, target=10, budget=10_000_000, floor=1_000_000, ceil=40_000_000):
+        self.lock = threading.Lock()
+        self.target = target
+        self.budget = budget
+        self.floor = floor
+        self.ceil = ceil
+        self.inflight = 0
+        self.tokens = 0
+        self.ok = 0
+        self.rejects = 0
+        self.peak_inflight = 0
+
+    def reserve(self, weight, stop, hard_stop):
+        while not stop.is_set() and not hard_stop.is_set():
+            with self.lock:
+                fits_tokens = self.tokens + weight <= self.budget
+                below_target = self.inflight < self.target
+                if fits_tokens or below_target:
+                    self.inflight += 1
+                    self.tokens += weight
+                    self.peak_inflight = max(self.peak_inflight, self.inflight)
+                    return True
+            stop.wait(0.2)
+        return False
+
+    def release(self, weight):
+        with self.lock:
+            self.inflight = max(0, self.inflight - 1)
+            self.tokens = max(0, self.tokens - weight)
+
+    def on_ok(self):
+        with self.lock:
+            self.ok += 1
+            if self.ok >= 10 and self.budget < self.ceil:
+                self.budget = min(self.ceil, int(self.budget * 1.15))
+                self.ok = 0
+
+    def on_reject(self):
+        with self.lock:
+            self.rejects += 1
+            self.budget = max(self.floor, int(self.budget * 0.7))
+            self.ok = 0
+
+    def on_reset(self):
+        with self.lock:
+            self.rejects += 1
+            self.budget = max(self.floor, int(self.budget * 0.85))
+            self.ok = 0
+
+
+def estimate_tokens(body: bytes) -> int:
+    """Rough input-token estimate: observed ratio is ~0.258 tok/char."""
+    return max(50_000, int(len(body) * 0.26))
+
+
+def estimate_tokens_of(chars: int, ratio: float = 0.26) -> int:
+    """Same estimate straight from the context size (avoids a full re-count)."""
+    return max(50_000, int(chars * ratio + 8_000))
+
+
+def worker(ks: KeyState, cfg, stop, hard_stop, log, total: TotalCost,
+           gate=None, pace=None):
     rng = random.Random()
+    gate = gate if gate is not None else Gate()
+    pace = pace if pace is not None else 0.0
     u = urlparse(cfg.url)
     host = u.hostname
     port = u.port or 443
@@ -339,31 +422,43 @@ def worker(ks: KeyState, cfg, stop, hard_stop, log, total: TotalCost):
     conn = Conn(host, port, path, cfg.timeout)
     if cfg.stagger:
         time.sleep(rng.uniform(0, cfg.stagger))
+    sent_on_conn = 0
     while not stop.is_set() and not hard_stop.is_set():
         if ks.dead:
             return
         if cfg.target_usd and total.get() >= cfg.target_usd:
             hard_stop.set()
             return
+        ctx_size = cfg.context_chars
         body = build_body(cfg, rng)
         headers = headers_for(cfg, ks.key, rng)
+        weight = estimate_tokens_of(ctx_size, getattr(cfg, "ratio", 0.26))
+        if not gate.reserve(weight, stop, hard_stop):
+            return
         t0 = time.time()
         shrunk = False
         old_chars = 0
+        slot = True
         try:
             if cfg.stream:
                 status, usage, raw, err_code = conn.post_stream(body, headers)
                 if status == 200 and usage is None:
                     with ks.lock:
                         ks.err += 1
-                        if err_code in CTX_ERR_CODES:
+                        if err_code == "context_length_exceeded":
                             old_chars = cfg.context_chars
-                            cfg.context_chars = max(200_000, int(old_chars * 0.9))
-                            shrunk = True
+                            cfg.context_chars = max(MIN_CONTEXT_CHARS, int(old_chars * 0.9))
+                            cfg.shrink_level = getattr(cfg, "shrink_level", 0) + 1
+                            shrunk = old_chars != cfg.context_chars
+                        elif err_code == "gateway_concurrency_limit":
+                            gate.on_reject()
                     if shrunk:
                         log.log(f"[{ks.label}] {err_code}: context-chars {old_chars}->{cfg.context_chars}")
                     else:
-                        log.log(f"[{ks.label}] stream ended without usage ({err_code})")
+                        log.log(f"[{ks.label}] no-usage code={err_code}")
+                    gate.release(weight)
+                    slot = False
+                    time.sleep(rng.uniform(2.0, 5.0) if err_code == "rate_limit_exceeded" else rng.uniform(0.5, 2.0))
                     continue
             else:
                 status, raw = conn.post(body, headers)
@@ -383,23 +478,38 @@ def worker(ks: KeyState, cfg, stop, hard_stop, log, total: TotalCost):
                     usage = d.get("usage") or {}
             dt = time.time() - t0
             if status == 200:
+                slot = False
+                gate.release(weight)
                 before = ks.cost
                 ks.add_usage(usage or {})
                 total.add(ks.cost - before)
                 with ks.lock:
                     ks.backoff = max(1.0, ks.backoff * 0.9)
+                    ks.net_fails = 0
+                    gate.on_ok()
                     ks.latencies.append(dt)
                     if len(ks.latencies) > 2000:
                         ks.latencies = ks.latencies[-1000:]
-                # auto-calibrate payload size to hit ~target_tokens with real tokenizer
-                if cfg.target_tokens and usage:
-                    inp = usage.get("input_tokens") or 0
-                    blen = len(body) or 1
-                    if inp > 50_000:
-                        ratio = inp / blen
-                        want = int(cfg.target_tokens / max(ratio, 0.05))
-                        want = max(400_000, min(2_000_000, want))
-                        cfg.context_chars = int(cfg.context_chars * 0.7 + want * 0.3)
+                # keep the payload at the token floor the user requires
+                if usage and cfg.target_tokens:
+                    got = usage.get("input_tokens") or 0
+                    if got > 50_000:
+                        ratio = got / max(1, ctx_size)
+                        cfg.ratio = ratio
+                        if got < cfg.target_tokens:
+                            cfg.context_chars = min(MAX_CONTEXT_CHARS, int(cfg.context_chars * min(1.35, cfg.target_tokens / got)))
+                        elif got > cfg.target_tokens * 1.05:
+                            cfg.context_chars = max(MIN_CONTEXT_CHARS, int(cfg.context_chars * 0.97))
+                if usage and getattr(cfg, "shrink_level", 0) > 0:
+                    # steady state again: creep back toward the ceiling
+                    cfg.shrink_level -= 1
+                    cfg.context_chars = min(MAX_CONTEXT_CHARS, int(cfg.context_chars * 1.05))
+                if usage:
+                    got = usage.get("input_tokens") or 0
+                    if got < MIN_INPUT_TOKENS:
+                        old_c = cfg.context_chars
+                        cfg.context_chars = min(MAX_CONTEXT_CHARS, int(old_c * 1.12))
+                        log.log(f"[{ks.label}] in={got} < {MIN_INPUT_TOKENS}: chars {old_c}->{cfg.context_chars}")
             elif status in (401, 402, 403):
                 with ks.lock:
                     ks.dead = True
@@ -413,14 +523,20 @@ def worker(ks: KeyState, cfg, stop, hard_stop, log, total: TotalCost):
                     bo = ks.backoff
                     ks.backoff = min(ks.backoff * 1.6, cfg.max_backoff)
                 log.log(f"[{ks.label}] HTTP {status}, backoff {bo:.1f}s")
+                gate.release(weight)
+                slot = False
+                if status in (502, 503, 504):
+                    gate.on_reject()
                 time.sleep(bo + rng.uniform(0, 1.0))
                 continue
             elif status in (400, 413, 502) and (b"context" in raw.lower() or b"exceed" in raw.lower()):
                 old = cfg.context_chars
-                cfg.context_chars = max(50_000, int(old * 0.85))
+                cfg.context_chars = max(MIN_CONTEXT_CHARS, int(old * 0.85))
                 with ks.lock:
                     ks.err += 1
                 log.log(f"[{ks.label}] context overflow, chars {old}->{cfg.context_chars}")
+                gate.release(weight)
+                slot = False
                 continue
             else:
                 with ks.lock:
@@ -428,15 +544,30 @@ def worker(ks: KeyState, cfg, stop, hard_stop, log, total: TotalCost):
                 log.log(f"[{ks.label}] HTTP {status}: {raw[:200].decode('utf-8', 'ignore')}")
                 time.sleep(0.5)
         except Exception as e:  # noqa: BLE001
+            gate.on_reset()
             with ks.lock:
                 ks.err += 1
+                net_fails = ks.net_fails = getattr(ks, "net_fails", 0) + 1
                 bo = ks.backoff
                 ks.backoff = min(ks.backoff * 1.5, cfg.max_backoff)
             log.log(f"[{ks.label}] {type(e).__name__}: {e}")
+            # a reset payload keeps getting dropped: shrink once, then retry
+            if net_fails >= 2 and cfg.context_chars > MIN_CONTEXT_CHARS:
+                old_c = cfg.context_chars
+                cfg.context_chars = max(MIN_CONTEXT_CHARS, int(old_c * 0.94))
+                log.log(f"[{ks.label}] payload reset twice, chars {old_c}->{cfg.context_chars}")
+                ks.net_fails = 0
             time.sleep(bo + rng.uniform(0, 1.0))
+        if slot:
+            gate.release(weight)
+        if sent_on_conn >= 3:
+            conn.close()
+            sent_on_conn = 0
         # jittered pacing between requests in the same thread
         if cfg.jitter:
             time.sleep(rng.uniform(0, cfg.jitter))
+        if pace:
+            time.sleep(pace)
     conn.close()
 
 
@@ -548,6 +679,8 @@ def run(cfg):
     hard_stop = threading.Event()
     started = time.time()
     total = TotalCost()
+    gate = Gate(target=cfg.workers_per_key, budget=cfg.gate_budget,
+                floor=cfg.gate_floor, ceil=cfg.gate_ceil)
     state_path = os.path.join(cfg.outdir, "state2.json")
     if cfg.resume:
         try:
@@ -577,7 +710,7 @@ def run(cfg):
     threads = []
     for ks in keys:
         for _ in range(ks.workers):
-            t = threading.Thread(target=worker, args=(ks, cfg, stop, hard_stop, log, total), daemon=True)
+            t = threading.Thread(target=worker, args=(ks, cfg, stop, hard_stop, log, total, gate, cfg.pace), daemon=True)
             t.start()
             threads.append(t)
 
@@ -603,19 +736,27 @@ def parse_args():
     p.add_argument("--keys-file", default=None)
     p.add_argument("--key-file", default=DEFAULT_KEY_FILE)
     p.add_argument("--workers-per-key", type=int, default=None)
-    p.add_argument("--context-chars", type=int, default=1_600_000,
+    p.add_argument("--context-chars", type=int, default=3_400_000,
                    help="realistic repo-dump size in chars (~0.5 tok/char -> ~800k tok)")
-    p.add_argument("--target-tokens", type=int, default=800_000,
+    p.add_argument("--target-tokens", type=int, default=820_000,
                    help="auto-calibrate payload size toward this input-token count (0=off)")
     p.add_argument("--jitter-size", type=float, default=0.08,
                    help="vary payload size per request by +/- this fraction")
     p.add_argument("--jitter", type=float, default=1.0,
                    help="random pause (sec) between requests per thread")
-    p.add_argument("--stagger", type=float, default=6.0)
+    p.add_argument("--stagger", type=float, default=0.0)
     p.add_argument("--target-usd", type=float, default=0.0,
                    help="stop when cumulative cost reaches this many USD (0=off)")
     p.add_argument("--duration", type=int, default=0)
-    p.add_argument("--timeout", type=int, default=900)
+    p.add_argument("--timeout", type=int, default=240)
+    p.add_argument("--gate-budget", type=int, default=12_000_000,
+                   help="initial token weight allowed in flight (provider caps this)")
+    p.add_argument("--gate-floor", type=int, default=1_000_000,
+                   help="lowest budget the adaptive gate will fall back to")
+    p.add_argument("--gate-ceil", type=int, default=40_000_000,
+                   help="highest budget the adaptive gate may probe up to")
+    p.add_argument("--pace", type=float, default=0.0,
+                   help="extra sleep (sec) after each request per thread")
     p.add_argument("--max-backoff", type=float, default=30.0)
     p.add_argument("--outdir", default=os.path.dirname(os.path.abspath(__file__)))
     p.add_argument("--dry-run", action="store_true",
