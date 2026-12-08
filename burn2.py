@@ -461,6 +461,7 @@ def worker(ks: KeyState, cfg, stop, hard_stop, log, total: TotalCost,
         t0 = time.time()
         shrunk = False
         old_chars = 0
+        grow_streak = getattr(cfg, "grow_streak", 0)
         slot = True
         try:
             if cfg.stream:
@@ -533,6 +534,19 @@ def worker(ks: KeyState, cfg, stop, hard_stop, log, total: TotalCost,
                             new_c = max(MIN_CONTEXT_CHARS, int(ctx_size * 0.92))
                             log.log(f"[{ks.label}] truncated in={got} of ~{int(expected)}: chars {ctx_size}->{new_c}")
                             cfg.context_chars = new_c
+                            grow_streak = 0
+                        else:
+                            # The provider window drifts: it accepted 1.2-1.6M
+                            # tokens in some hours and only ~750k in others.
+                            # Creep back up slowly after a long clean streak so
+                            # the burner rides whatever ceiling is open now.
+                            grow_streak += 1
+                            if grow_streak >= 15 and ctx_size < MAX_CONTEXT_CHARS:
+                                grow_streak = 0
+                                new_c = min(MAX_CONTEXT_CHARS, int(ctx_size * 1.04))
+                                log.log(f"[{ks.label}] clean streak: chars {ctx_size}->{new_c}")
+                                cfg.context_chars = new_c
+                cfg.grow_streak = grow_streak
                 if usage and getattr(cfg, "shrink_level", 0) > 0:
                     # steady state again: creep back toward the ceiling
                     cfg.shrink_level -= 1
