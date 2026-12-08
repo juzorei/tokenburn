@@ -592,12 +592,10 @@ def worker(ks: KeyState, cfg, stop, hard_stop, log, total: TotalCost,
                 bo = ks.backoff
                 ks.backoff = min(ks.backoff * 1.5, cfg.max_backoff)
             log.log(f"[{ks.label}] {type(e).__name__}: {e}")
-            # a reset payload keeps getting dropped: shrink once, then retry
-            if net_fails >= 2 and cfg.context_chars > MIN_CONTEXT_CHARS:
-                old_c = cfg.context_chars
-                cfg.context_chars = max(MIN_CONTEXT_CHARS, int(old_c * 0.94))
-                log.log(f"[{ks.label}] payload reset twice, chars {old_c}->{cfg.context_chars}")
-                ks.net_fails = 0
+            # NOTE: network resets (SSL/RST) are not a size problem -- shrinking
+            # the payload on them dragged the context down to below the token
+            # floor while the window was actually open. Only context_length_
+            # exceeded is allowed to shrink (handled on the success path).
             time.sleep(bo + rng.uniform(0, 1.0))
         if slot:
             gate.release(weight)
