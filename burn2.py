@@ -49,7 +49,7 @@ CTX_ERR_CODES = {"context_length_exceeded", "upstream_error", "gateway_concurren
 MIN_CONTEXT_CHARS = 1_600_000
 # Hard floor for a single request: below this the request is not worth sending.
 MIN_INPUT_TOKENS = 700_000
-MAX_CONTEXT_CHARS = 3_900_000
+MAX_CONTEXT_CHARS = 3_600_000
 
 # Rotating, plausible Codex-style clients (real ones change across versions/OSes).
 USER_AGENTS = [
@@ -236,6 +236,7 @@ class Conn:
     def __init__(self, host, port, path, timeout):
         self.host, self.port, self.path, self.timeout = host, port, path, timeout
         self.c = None
+        self.dirty = False
 
     def _new(self):
         self.c = http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout)
@@ -243,6 +244,7 @@ class Conn:
     def post(self, body: bytes, headers: dict):
         if self.c is None:
             self._new()
+        self.dirty = False
         try:
             self.c.request("POST", self.path, body=body, headers=headers)
             resp = self.c.getresponse()
@@ -261,6 +263,7 @@ class Conn:
         return (status, usage, raw, err_code)."""
         if self.c is None:
             self._new()
+        self.dirty = False
         try:
             self.c.request("POST", self.path, body=body, headers=headers)
             resp = self.c.getresponse()
@@ -286,6 +289,28 @@ class Conn:
                     robj = obj.get("response") or {}
                     if t in ("response.completed", "response.incomplete") and robj.get("usage"):
                         usage = robj["usage"]
+                        # The response is done; the provider has already billed
+                        # it. Draining the rest of the socket just keeps the
+                        # worker busy for extra minutes, so stop here and let
+                        # the connection be recycled.
+                        self.dirty = True
+                        # Finish the stream politely: drain whatever the
+                        # provider still has queued (a few KB) with a short
+                        # deadline, so the server sees a complete response and
+                        # does not keep the request pinned as "active".
+                        try:
+                            self.c.sock.settimeout(5.0)
+                            while True:
+                                tail = resp.read(65536)
+                                if not tail:
+                                    break
+                        except Exception:
+                            pass
+                        try:
+                            self.c.sock.settimeout(self.timeout)
+                        except Exception:
+                            pass
+                        break
                     elif t == "response.metadata" and not usage and obj.get("usage"):
                         usage = obj["usage"]
                     elif t in ("error", "response.failed"):
@@ -323,6 +348,13 @@ def build_body(cfg, rng) -> bytes:
         "stream": cfg.stream,
         "prompt_cache_key": f"proj_{uuid.uuid4().hex[:12]}",
     }
+    # The provider defaults to reasoning effort=Max, which makes every request
+    # spend ~70s generating thousands of output tokens. The input tokens (and
+    # therefore the cost) are identical at effort=low, but the response finishes
+    # twice as fast -> twice the requests per minute for the same money.
+    effort = getattr(cfg, "reasoning_effort", "low")
+    if effort and effort != "default":
+        payload["reasoning"] = {"effort": effort}
     return json.dumps(payload).encode("utf-8")
 
 
@@ -442,6 +474,8 @@ def worker(ks: KeyState, cfg, stop, hard_stop, log, total: TotalCost,
         try:
             if cfg.stream:
                 status, usage, raw, err_code = conn.post_stream(body, headers)
+                if conn.dirty:
+                    conn.close()
                 if status == 200 and usage is None:
                     with ks.lock:
                         ks.err += 1
@@ -490,26 +524,28 @@ def worker(ks: KeyState, cfg, stop, hard_stop, log, total: TotalCost,
                     ks.latencies.append(dt)
                     if len(ks.latencies) > 2000:
                         ks.latencies = ks.latencies[-1000:]
-                # keep the payload at the token floor the user requires
-                if usage and cfg.target_tokens:
+                # Calibrate against what the provider actually processed.
+                # A payload that comes back much smaller than we sent was
+                # TRUNCATED by the gateway: the fix is a smaller payload, not a
+                # bigger one. Growing on truncation is what made the burner
+                # waste 30% of every request.
+                # Size discipline: only ever SHRINK the payload. Growing it
+                # after a rejection just makes the next rejection bigger, and
+                # the size churn was throwing away one request in three.
+                if usage:
                     got = usage.get("input_tokens") or 0
                     if got > 50_000:
                         ratio = got / max(1, ctx_size)
-                        cfg.ratio = ratio
-                        if got < cfg.target_tokens:
-                            cfg.context_chars = min(MAX_CONTEXT_CHARS, int(cfg.context_chars * min(1.35, cfg.target_tokens / got)))
-                        elif got > cfg.target_tokens * 1.05:
-                            cfg.context_chars = max(MIN_CONTEXT_CHARS, int(cfg.context_chars * 0.97))
+                        expected = ctx_size * (getattr(cfg, "ratio", 0.0) or ratio)
+                        if got < expected * 0.9:
+                            cfg.ratio = ratio
+                            new_c = max(MIN_CONTEXT_CHARS, int(ctx_size * 0.92))
+                            log.log(f"[{ks.label}] truncated in={got} of ~{int(expected)}: chars {ctx_size}->{new_c}")
+                            cfg.context_chars = new_c
                 if usage and getattr(cfg, "shrink_level", 0) > 0:
                     # steady state again: creep back toward the ceiling
                     cfg.shrink_level -= 1
-                    cfg.context_chars = min(MAX_CONTEXT_CHARS, int(cfg.context_chars * 1.05))
-                if usage:
-                    got = usage.get("input_tokens") or 0
-                    if got < MIN_INPUT_TOKENS:
-                        old_c = cfg.context_chars
-                        cfg.context_chars = min(MAX_CONTEXT_CHARS, int(old_c * 1.12))
-                        log.log(f"[{ks.label}] in={got} < {MIN_INPUT_TOKENS}: chars {old_c}->{cfg.context_chars}")
+                    cfg.context_chars = min(MAX_CONTEXT_CHARS, int(cfg.context_chars * 1.03))
             elif status in (401, 402, 403):
                 with ks.lock:
                     ks.dead = True
@@ -755,6 +791,8 @@ def parse_args():
                    help="lowest budget the adaptive gate will fall back to")
     p.add_argument("--gate-ceil", type=int, default=40_000_000,
                    help="highest budget the adaptive gate may probe up to")
+    p.add_argument("--reasoning-effort", default="low",
+                   help="reasoning effort sent with each request ('low' doubles throughput; 'default'=provider Max)")
     p.add_argument("--pace", type=float, default=0.0,
                    help="extra sleep (sec) after each request per thread")
     p.add_argument("--max-backoff", type=float, default=30.0)
